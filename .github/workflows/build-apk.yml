@@ -1,0 +1,43 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Unzip project and compile APK
+        run: |
+          ZIP_FILE=$(ls -t *.zip | head -n 1)
+          echo "Using archive: $ZIP_FILE"
+          rm -rf build_src
+          mkdir -p build_src
+          unzip -o "$ZIP_FILE" -d build_src
+          PROJECT_DIR=$(dirname "$(find build_src -maxdepth 2 \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1)")
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v3.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HindiSanskritPdfReader-v3-APK
+          path: HindiSanskritPdfReader-v3.apk

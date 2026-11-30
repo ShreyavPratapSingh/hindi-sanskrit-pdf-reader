@@ -4,151 +4,335 @@ on:
   push:
     branches: [ main ]
     paths:
-      - '*.zip'
+      - 'HindiSanskritPdfReader-v10.zip'
+      - 'android-app/**'
+      - 'pronunciation_dict.json'
+      - '.github/workflows/build-apk.yml'
   schedule:
-    - cron: '0 2 * * 1,3,5'      # Mon/Wed/Fri: start a Kaggle GPU run
-    - cron: '30 */6 * * *'       # every 6 hours: collect a finished voice
+    # Three 10-hour sessions per week = up to 30 scheduled GPU session-hours.
+    - cron: '0 2 * * 1,3,5'
+    # Check for a finished output and publish it to the private voice repo.
+    - cron: '30 */6 * * *'
   workflow_dispatch:
     inputs:
-      auto_learn:
-        description: 'true = start Kaggle GPU run, false = collect finished voice now'
+      start_training:
+        description: 'Start one additional 10-hour Kaggle session (counts toward your weekly GPU allowance)'
         required: false
-        default: 'true'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-  KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
-  KERNEL_SLUG: shreyavpratapsingh/fork-of-notebook48e4e62037
+  KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shreyavpratapsingh/fork-of-notebook48e4e62037' }}
   SHERPA_VERSION: v1.12.40
+  VOICE_REPO: ShreyavPratapSingh/hindi-sanskrit-voice-private
 
 jobs:
-  # ---------------------------------------------------------------- start a GPU run
+  # ---------------------------------------------------------------- train or resume the existing private Kaggle kernel
   start_kaggle:
-    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 2 * * 1,3,5') || (github.event_name == 'workflow_dispatch' && inputs.auto_learn != 'false') }}
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 2 * * 1,3,5') || (github.event_name == 'workflow_dispatch' && inputs.start_training == true) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
     steps:
-      - name: Start Kaggle GPU run (carries previous clips and checkpoints forward)
+      - name: Validate Kaggle credentials and install CLI
+        shell: bash
         run: |
-          pip install -q -U kaggle
-          STATUS=$(kaggle kernels status "$KERNEL_SLUG" || true)
-          echo "Current Kaggle status: $STATUS"
-          if echo "$STATUS" | grep -qiE "running|queued"; then
-            echo "Kaggle GPU run is already active. Skipping."
-            exit 0
+          set -euo pipefail
+          test -n "${KAGGLE_USERNAME}" || { echo "Missing KAGGLE_USERNAME Actions secret."; exit 1; }
+          test -n "${KAGGLE_KEY}" || { echo "Missing KAGGLE_KEY Actions secret."; exit 1; }
+          python -m pip install --quiet --upgrade kaggle
+
+      - name: Check whether the Kaggle kernel is already active
+        id: status
+        shell: bash
+        run: |
+          set -euo pipefail
+          STATUS="$(kaggle kernels status "$KERNEL_SLUG" 2>&1 || true)"
+          echo "$STATUS"
+          if echo "$STATUS" | grep -qiE 'running|queued'; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+            echo "A Kaggle session is already active; this scheduled start will not overlap it."
+          else
+            echo "active=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Restore the previous private checkpoint dataset
+        if: steps.status.outputs.active != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf prev prev_ds job
           mkdir -p prev prev_ds job
 
-          # 1) previous run output -> private dataset "voice-state" (lets training resume)
+          DATASET_ID="${KAGGLE_USERNAME}/voice-state"
+          DATASET_EXISTS=false
+          if kaggle datasets status "$DATASET_ID" >/dev/null 2>&1; then
+            DATASET_EXISTS=true
+          fi
+
+          # A completed/previous run must provide state/. If the state dataset
+          # already exists but its output is missing, stop rather than silently
+          # starting training from scratch and losing continuity.
           kaggle kernels output "$KERNEL_SLUG" -p prev || true
-          if [ -d prev/state ]; then
-            cp -r prev/state/. prev_ds/
-            printf '{"title":"voice-state","id":"%s/voice-state","licenses":[{"name":"CC0-1.0"}],"isPrivate":true}' "$KAGGLE_USERNAME" > prev_ds/dataset-metadata.json
-            if kaggle datasets status "$KAGGLE_USERNAME/voice-state" >/dev/null 2>&1; then
-              kaggle datasets version -p prev_ds -m "state $(date -u +%F-%H%M)" --dir-mode zip
+          STATE_HAS_FILES=false
+          if [[ -d prev/state ]] && find prev/state -type f -print -quit | grep -q .; then
+            STATE_HAS_FILES=true
+          fi
+
+          if [[ "$STATE_HAS_FILES" == true ]]; then
+            cp -a prev/state/. prev_ds/
+            rm -f prev_ds/dataset-metadata.json
+            python - <<'PY'
+          import json, os
+          metadata = {
+              "title": "Private Voice Training State",
+              "id": f"{os.environ['KAGGLE_USERNAME']}/voice-state",
+              # The source-data/checkpoint rights are not asserted as CC0.
+              "licenses": [{"name": "unknown"}],
+          }
+          with open("prev_ds/dataset-metadata.json", "w", encoding="utf-8") as f:
+              json.dump(metadata, f, indent=2)
+          PY
+            if [[ "$DATASET_EXISTS" == true ]]; then
+              kaggle datasets version -p prev_ds -m "Checkpoint $(date -u +%F-%H%M%S)" --dir-mode zip
             else
               kaggle datasets create -p prev_ds --dir-mode zip
             fi
-            for i in $(seq 1 40); do
-              S=$(kaggle datasets status "$KAGGLE_USERNAME/voice-state" 2>&1 || true)
-              echo "dataset status: $S"
-              echo "$S" | grep -qi "ready" && break
+
+            READY=false
+            for _ in $(seq 1 40); do
+              DATASET_STATUS="$(kaggle datasets status "$DATASET_ID" 2>&1 || true)"
+              echo "$DATASET_STATUS"
+              if echo "$DATASET_STATUS" | grep -qi 'ready'; then
+                READY=true
+                break
+              fi
               sleep 15
             done
+            [[ "$READY" == true ]] || { echo "Checkpoint dataset did not become ready; refusing to start without the previous state."; exit 1; }
+          elif [[ "$DATASET_EXISTS" == true ]]; then
+            echo "ERROR: voice-state already exists, but the latest Kaggle output has no state/ directory."
+            echo "The notebook must export its checkpoints/state into state/ before the next run."
+            exit 1
           else
-            echo "No previous state yet (first run)."
+            echo "First training session: no previous state dataset exists yet."
           fi
 
-          # 2) push the notebook with GPU + internet (+ state dataset if it exists)
-          kaggle kernels pull "$KERNEL_SLUG" -p job -m
-          python3 - <<'PY'
-          import json, os, subprocess
-          p = "job/kernel-metadata.json"
-          d = json.load(open(p))
-          d["enable_gpu"] = True
-          d["enable_internet"] = True
-          d["is_private"] = True
-          user = os.environ["KAGGLE_USERNAME"]
-          ok = subprocess.run(["kaggle", "datasets", "status", f"{user}/voice-state"],
-                              capture_output=True, text=True).returncode == 0
-          d["dataset_sources"] = [f"{user}/voice-state"] if ok else []
-          json.dump(d, open(p, "w"), indent=2)
-          PY
-          kaggle kernels push -p job
-          echo "Kaggle GPU run started."
-
-  # ---------------------------------------------------------------- collect finished voice
-  collect_voice:
-    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '30 */6 * * *') || (github.event_name == 'workflow_dispatch' && inputs.auto_learn == 'false') }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Copy finished voice into the PRIVATE voice repo
-        env:
-          VOICE_REPO: ${{ secrets.VOICE_REPO }}
-          VOICE_REPO_TOKEN: ${{ secrets.VOICE_REPO_TOKEN }}
+      - name: Pull the saved Kaggle notebook and enable private GPU execution
+        if: steps.status.outputs.active != 'true'
+        shell: bash
         run: |
-          if [ -z "$VOICE_REPO" ] || [ -z "$VOICE_REPO_TOKEN" ]; then
-            echo "VOICE_REPO / VOICE_REPO_TOKEN secrets are not set yet. Skipping."; exit 0
+          set -euo pipefail
+          kaggle kernels pull "$KERNEL_SLUG" -p job -m
+          test -s job/kernel-metadata.json
+          python - <<'PY'
+          import json, os, subprocess
+          path = "job/kernel-metadata.json"
+          with open(path, encoding="utf-8") as f:
+              metadata = json.load(f)
+
+          metadata["enable_gpu"] = True
+          metadata["enable_internet"] = True
+          metadata["is_private"] = True
+
+          # Preserve the notebook's existing input datasets; append voice-state.
+          sources = metadata.get("dataset_sources") or []
+          state_id = f"{os.environ['KAGGLE_USERNAME']}/voice-state"
+          exists = subprocess.run(
+              ["kaggle", "datasets", "status", state_id],
+              capture_output=True,
+              text=True
+          ).returncode == 0
+          if exists and state_id not in sources:
+              sources.append(state_id)
+          metadata["dataset_sources"] = sources
+
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(metadata, f, indent=2)
+          PY
+
+      - name: Push and run the notebook (10-hour maximum)
+        if: steps.status.outputs.active != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Kaggle's --timeout is seconds. Three scheduled 10-hour runs make
+          # a maximum of 30 scheduled session-hours per week.
+          kaggle kernels push -p job --timeout 36000 --accelerator NvidiaTeslaT4
+          echo "Kaggle notebook submitted. The next scheduled run will restore state/ and resume."
+
+  # ---------------------------------------------------------------- publish completed model to the private voice repository
+  collect_voice:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '30 */6 * * *') || (github.event_name == 'workflow_dispatch' && inputs.start_training != true) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      VOICE_REPO_TOKEN: ${{ secrets.VOICE_REPO_TOKEN }}
+    steps:
+      - name: Validate credentials and install tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${KAGGLE_USERNAME}" || { echo "Missing KAGGLE_USERNAME Actions secret."; exit 1; }
+          test -n "${KAGGLE_KEY}" || { echo "Missing KAGGLE_KEY Actions secret."; exit 1; }
+          test -n "${VOICE_REPO_TOKEN}" || { echo "Missing VOICE_REPO_TOKEN Actions secret."; exit 1; }
+          python -m pip install --quiet --upgrade kaggle
+
+      - name: Check Kaggle status and download completed output
+        shell: bash
+        run: |
+          set -euo pipefail
+          STATUS="$(kaggle kernels status "$KERNEL_SLUG" 2>&1 || true)"
+          echo "$STATUS"
+          if ! echo "$STATUS" | grep -qi 'complete'; then
+            echo "The Kaggle kernel has not completed successfully yet; collector will retry at the next six-hour check."
+            exit 0
           fi
-          pip install -q -U kaggle
-          STATUS=$(kaggle kernels status "$KERNEL_SLUG" || true); echo "$STATUS"
-          if ! echo "$STATUS" | grep -qi "complete"; then echo "Kaggle run not finished yet."; exit 0; fi
-          mkdir -p out && kaggle kernels output "$KERNEL_SLUG" -p out || true
-          if [ ! -f out/voice_out/READY ]; then echo "No voice exported yet (needs more data or training)."; exit 0; fi
-          git clone "https://x-access-token:${VOICE_REPO_TOKEN}@github.com/${VOICE_REPO}.git" vr
-          cd vr
-          NEW=$(cat ../out/voice_out/READY)
-          if [ -f READY ] && [ "$(cat READY)" = "$NEW" ]; then echo "Already collected."; exit 0; fi
-          cp ../out/voice_out/voice.onnx ../out/voice_out/tokens.txt ../out/voice_out/READY .
+
+          rm -rf out
+          mkdir -p out
+          kaggle kernels output "$KERNEL_SLUG" -p out
+
+          VOICE_DIR="out/voice_out"
+          test -s "$VOICE_DIR/READY" || { echo "No READY marker in voice_out; training may still need more authorized speech data."; exit 0; }
+          test -s "$VOICE_DIR/voice.onnx" || { echo "voice.onnx is missing from voice_out."; exit 1; }
+          test -s "$VOICE_DIR/tokens.txt" || { echo "tokens.txt is missing from voice_out."; exit 1; }
+
+          MODEL_BYTES="$(stat -c '%s' "$VOICE_DIR/voice.onnx")"
+          if (( MODEL_BYTES < 1000000 )); then
+            echo "voice.onnx is unexpectedly small ($MODEL_BYTES bytes); refusing to publish."
+            exit 1
+          fi
+          if (( MODEL_BYTES > 94371840 )); then
+            echo "voice.onnx exceeds the 90 MiB safe limit for the app's GitHub Contents API download."
+            echo "Use a smaller model or a different authenticated file host before publishing."
+            exit 1
+          fi
+
+      - name: Verify destination is private and publish the app-compatible files
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_PRIVATE="$(curl --fail --silent --show-error \
+            -H "Authorization: Bearer $VOICE_REPO_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$VOICE_REPO" | jq -r '.private')"
+          if [[ "$REPO_PRIVATE" != "true" ]]; then
+            echo "The destination repository is not private or the token cannot read its metadata."
+            exit 1
+          fi
+
+          REMOTE="https://x-access-token:${VOICE_REPO_TOKEN}@github.com/${VOICE_REPO}.git"
+          if git ls-remote --heads "$REMOTE" refs/heads/main | grep -q .; then
+            git clone --depth 1 --branch main "$REMOTE" voice_repo
+          else
+            mkdir -p voice_repo
+            git -C voice_repo init -b main
+            git -C voice_repo remote add origin "$REMOTE"
+          fi
+
+          cp out/voice_out/voice.onnx voice_repo/voice.onnx
+          cp out/voice_out/tokens.txt voice_repo/tokens.txt
+          tr -d '\r\n' < out/voice_out/READY > voice_repo/READY
+          # Piper's sidecar JSON may be retained for reference, but this V10
+          # app runtime reads voice.onnx + tokens.txt and uses bundled eSpeak data.
+          if [[ -s out/voice_out/voice.onnx.json ]]; then
+            cp out/voice_out/voice.onnx.json voice_repo/voice.onnx.json
+          fi
+
+          cd voice_repo
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A && git commit -m "New voice $NEW" && git push
+          git add -f voice.onnx tokens.txt READY
+          if [[ -s voice.onnx.json ]]; then git add -f voice.onnx.json; fi
 
-  # ---------------------------------------------------------------- build the app
+          if git diff --cached --quiet; then
+            echo "Private voice repository already contains this model version."
+            exit 0
+          fi
+          VERSION="$(cat READY)"
+          git commit -m "Publish private voice model $VERSION"
+          git push origin HEAD:main
+
+  # ---------------------------------------------------------------- build the Android app from the checked-in source archive
   build_apk:
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip newest project archive
+      - name: Unzip and validate the Android source archive
+        shell: bash
         run: |
-          ZIP_FILE=$(ls *.zip | sort -V | tail -n 1)
-          echo "Using archive: $ZIP_FILE"
-          rm -rf build_src && mkdir -p build_src
-          unzip -o "$ZIP_FILE" -d build_src
-          if [ -f pronunciation_dict.json ]; then
+          set -euo pipefail
+          ZIP_FILE="HindiSanskritPdfReader-v10.zip"
+          if [[ ! -s "$ZIP_FILE" ]]; then
+            echo "ERROR: $ZIP_FILE is missing. Upload the editable Android source ZIP, not an APK-only ZIP."
+            exit 1
+          fi
+          unzip -t "$ZIP_FILE" >/dev/null
+          rm -rf build_src
+          mkdir -p build_src
+          unzip -q "$ZIP_FILE" -d build_src
+          test -f build_src/android-app/app/src/main/AndroidManifest.xml
+          if [[ -s pronunciation_dict.json ]]; then
             cp -f pronunciation_dict.json build_src/android-app/app/src/main/assets/pronunciation_dict.json
           fi
+          echo "Android source archive validated."
 
       - name: Add offline neural voice engine (sherpa-onnx) and built-in Hindi voice
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
           APP=build_src/android-app/app
-          V=$SHERPA_VERSION
-          curl -fsSL -o /tmp/sherpa-android.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/$V/sherpa-onnx-$V-android.tar.bz2"
-          mkdir -p /tmp/sx && tar xjf /tmp/sherpa-android.tar.bz2 -C /tmp/sx
+          V="$SHERPA_VERSION"
+
+          curl --fail --location --silent --show-error \
+            -o /tmp/sherpa-android.tar.bz2 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/$V/sherpa-onnx-$V-android.tar.bz2"
+          mkdir -p /tmp/sherpa_unpack
+          tar -xjf /tmp/sherpa-android.tar.bz2 -C /tmp/sherpa_unpack
+
           for ABI in arm64-v8a armeabi-v7a; do
-            mkdir -p $APP/src/main/jniLibs/$ABI
-            cp /tmp/sx/jniLibs/$ABI/libonnxruntime.so /tmp/sx/jniLibs/$ABI/libsherpa-onnx-jni.so $APP/src/main/jniLibs/$ABI/
+            mkdir -p "$APP/src/main/jniLibs/$ABI"
+            cp "/tmp/sherpa_unpack/jniLibs/$ABI/libonnxruntime.so" "$APP/src/main/jniLibs/$ABI/"
+            cp "/tmp/sherpa_unpack/jniLibs/$ABI/libsherpa-onnx-jni.so" "$APP/src/main/jniLibs/$ABI/"
           done
-          mkdir -p $APP/src/main/java/com/k2fsa/sherpa/onnx
-          curl -fsSL -o $APP/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$V/sherpa-onnx/kotlin-api/Tts.kt"
-          curl -fsSL -o /tmp/voice.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-rohan-medium.tar.bz2"
-          tar xjf /tmp/voice.tar.bz2 -C /tmp
-          mkdir -p $APP/src/main/assets/voice_builtin
-          cp /tmp/vits-piper-hi_IN-rohan-medium/hi_IN-rohan-medium.onnx $APP/src/main/assets/voice_builtin/model.onnx
-          cp /tmp/vits-piper-hi_IN-rohan-medium/tokens.txt $APP/src/main/assets/voice_builtin/tokens.txt
-          rm -rf $APP/src/main/assets/espeak-ng-data
-          cp -r /tmp/vits-piper-hi_IN-rohan-medium/espeak-ng-data $APP/src/main/assets/espeak-ng-data
-          test -s $APP/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt
-          test -s $APP/src/main/jniLibs/arm64-v8a/libsherpa-onnx-jni.so
-          test -s $APP/src/main/assets/voice_builtin/model.onnx
-          echo "Neural voice runtime added."
+
+          mkdir -p "$APP/src/main/java/com/k2fsa/sherpa/onnx"
+          curl --fail --location --silent --show-error \
+            -o "$APP/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt" \
+            "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$V/sherpa-onnx/kotlin-api/Tts.kt"
+
+          curl --fail --location --silent --show-error \
+            -o /tmp/hi-IN-voice.tar.bz2 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-rohan-medium.tar.bz2"
+          mkdir -p /tmp/hi-IN-voice
+          tar -xjf /tmp/hi-IN-voice.tar.bz2 -C /tmp/hi-IN-voice
+          MODEL_DIR="$(find /tmp/hi-IN-voice -type f -name 'hi_IN-rohan-medium.onnx' -printf '%h\n' -quit)"
+          test -n "$MODEL_DIR"
+
+          mkdir -p "$APP/src/main/assets/voice_builtin"
+          cp "$MODEL_DIR/hi_IN-rohan-medium.onnx" "$APP/src/main/assets/voice_builtin/model.onnx"
+          cp "$MODEL_DIR/tokens.txt" "$APP/src/main/assets/voice_builtin/tokens.txt"
+          rm -rf "$APP/src/main/assets/espeak-ng-data"
+          cp -a "$MODEL_DIR/espeak-ng-data" "$APP/src/main/assets/espeak-ng-data"
+
+          test -s "$APP/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt"
+          test -s "$APP/src/main/jniLibs/arm64-v8a/libsherpa-onnx-jni.so"
+          test -s "$APP/src/main/assets/voice_builtin/model.onnx"
+          test -s "$APP/src/main/assets/voice_builtin/tokens.txt"
+          echo "Neural runtime, JNI libraries, bundled Hindi voice, and eSpeak data are present."
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -162,13 +346,19 @@ jobs:
           gradle-version: '8.7'
 
       - name: Compile Android APK
+        shell: bash
         run: |
+          set -euo pipefail
           cd build_src/android-app
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v10.apk"
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          cp "$APK" "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v10.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: HindiSanskritPdfReader-v10-APK
           path: HindiSanskritPdfReader-v10.apk
+          if-no-files-found: error
+          retention-days: 14

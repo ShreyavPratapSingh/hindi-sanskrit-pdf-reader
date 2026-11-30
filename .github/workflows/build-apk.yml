@@ -3,6 +3,10 @@ name: Build Offline APK & Auto-Learn Channels
 on:
   push:
     branches: [ main ]
+    paths:
+      - '*.zip'
+  schedule:
+    - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       auto_learn:
@@ -21,23 +25,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip project archive
+      - name: Auto-learn from all 5 YouTube channels
+        if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
         run: |
-          ZIP_FILE=$(ls -t *.zip | head -n 1)
-          echo "Using archive: $ZIP_FILE"
-          rm -rf build_src
-          mkdir -p build_src
-          unzip -o "$ZIP_FILE" -d build_src
-
-          if [ ! -f "pronunciation_dict.json" ]; then
-            cp build_src/android-app/app/src/main/assets/pronunciation_dict.json ./pronunciation_dict.json
-          fi
-
-      - name: Auto-learn new words from the 5 YouTube channels
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_learn == 'true' }}
-        run: |
-          pip install -q -U yt-dlp
-          python3 build_src/learning/auto_learn_channels.py
+          pip install -q -U yt-dlp youtube-transcript-api
+          python3 auto_learn_channels.py
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -53,10 +45,16 @@ jobs:
             git push
           fi
 
-      - name: Bake dictionary into Android APK assets
+      - name: Unzip project archive for APK build
         if: ${{ github.event_name == 'push' }}
         run: |
-          cp -f pronunciation_dict.json build_src/android-app/app/src/main/assets/pronunciation_dict.json
+          ZIP_FILE=$(ls -t *.zip | head -n 1)
+          rm -rf build_src
+          mkdir -p build_src
+          unzip -o "$ZIP_FILE" -d build_src
+          if [ -f "pronunciation_dict.json" ]; then
+            cp -f pronunciation_dict.json build_src/android-app/app/src/main/assets/pronunciation_dict.json
+          fi
 
       - name: Set up JDK 17
         if: ${{ github.event_name == 'push' }}

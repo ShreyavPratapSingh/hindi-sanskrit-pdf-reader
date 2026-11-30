@@ -37,32 +37,38 @@ jobs:
           mkdir -p build_src
           unzip -o "$ZIP_FILE" -d build_src
 
-          # Initialize root dictionary once from the ZIP if it does not exist yet
           if [ ! -f "pronunciation_dict.json" ]; then
             cp build_src/android-app/app/src/main/assets/pronunciation_dict.json ./pronunciation_dict.json
           fi
 
-      - name: Optional cumulative YouTube learning (never resets previous data)
+      - name: Optional cumulative YouTube learning
         if: ${{ github.event_name == 'workflow_dispatch' && (inputs.youtube_url != '' || inputs.new_word_rules != '') }}
+        env:
+          YOUTUBE_URL: ${{ inputs.youtube_url }}
+          CLIP_SECTION: ${{ inputs.clip_section }}
+          NEW_WORD_RULES: ${{ inputs.new_word_rules }}
         run: |
-          if [ -n "${{ inputs.youtube_url }}" ]; then
+          if [ -n "$YOUTUBE_URL" ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq ffmpeg
             pip install -q yt-dlp allosaurus
-            python3 build_src/learning/learn_and_merge.py "${{ inputs.youtube_url }}" "${{ inputs.clip_section }}" "${{ inputs.new_word_rules }}"
+            python3 build_src/learning/learn_and_merge.py "$YOUTUBE_URL" "$CLIP_SECTION" "$NEW_WORD_RULES"
           else
-            python3 -c "
-import json
-from pathlib import Path
-p = Path('pronunciation_dict.json')
-d = json.loads(p.read_text(encoding='utf-8'))
-for pair in '''${{ inputs.new_word_rules }}'''.split(';'):
-    if '=' in pair:
-        k, v = pair.split('=', 1)
-        if k.strip() and v.strip():
-            d[k.strip()] = v.strip()
-p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-"
+            python3 - << 'EOF'
+          import json
+          import os
+          from pathlib import Path
+
+          p = Path("pronunciation_dict.json")
+          d = json.loads(p.read_text(encoding="utf-8"))
+          rules = os.environ.get("NEW_WORD_RULES", "")
+          for pair in rules.split(";"):
+              if "=" in pair:
+                  k, v = pair.split("=", 1)
+                  if k.strip() and v.strip():
+                      d[k.strip()] = v.strip()
+          p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          EOF
           fi
 
           git config user.name "github-actions[bot]"

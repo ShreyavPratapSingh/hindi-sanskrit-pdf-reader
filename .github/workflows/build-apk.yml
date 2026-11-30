@@ -1,4 +1,4 @@
-name: Build Offline APK & Auto-Learn Channels
+name: Build Offline APK & Trigger Kaggle GPU
 
 on:
   push:
@@ -6,11 +6,12 @@ on:
     paths:
       - '*.zip'
   schedule:
-    - cron: '0 2 * * *'
+    # Auto-starts a 9.5-hour Kaggle GPU run every Mon, Wed, Fri (28.5 hrs/week)
+    - cron: '0 2 * * 1,3,5'
   workflow_dispatch:
     inputs:
       auto_learn:
-        description: 'Run automated channel learning (true/false)'
+        description: 'Trigger Kaggle GPU learning run (true/false)'
         required: false
         default: 'true'
 
@@ -18,32 +19,34 @@ permissions:
   contents: write
 
 jobs:
-  learn_and_build:
+  trigger_kaggle_or_build:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Auto-learn from all 5 YouTube channels
+      - name: Trigger Kaggle GPU Notebook Remotely
         if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KERNEL_SLUG: shreyavpratapsingh/fork-of-notebook48e4e62037
         run: |
-          pip install -q -U yt-dlp youtube-transcript-api
-          python3 auto_learn_channels.py
+          pip install -q -U kaggle
 
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add pronunciation_dict.json
-          if [ -f "processed_videos.json" ]; then
-            git add processed_videos.json
+          STATUS=$(kaggle kernels status "$KERNEL_SLUG" || true)
+          echo "Current Kaggle status: $STATUS"
+          if echo "$STATUS" | grep -qiE "running|queued"; then
+            echo "Kaggle GPU run is already active. Skipping duplicate trigger."
+            exit 0
           fi
-          if [ -f "learned_sessions_log.txt" ]; then
-            git add learned_sessions_log.txt
-          fi
-          if ! git diff --cached --quiet; then
-            git commit -m "Auto-learned new pronunciations from channels [skip ci]"
-            git push
-          fi
+
+          mkdir -p kaggle_job
+          kaggle kernels pull "$KERNEL_SLUG" -p kaggle_job -m
+          python3 -c "import json; p='kaggle_job/kernel-metadata.json'; d=json.load(open(p)); d['enable_gpu']=True; d['enable_internet']=True; d['is_private']=True; json.dump(d, open(p,'w'), indent=2)"
+          kaggle kernels push -p kaggle_job
+          echo "Kaggle GPU learning run started successfully."
 
       - name: Unzip project archive for APK build
         if: ${{ github.event_name == 'push' }}
@@ -74,11 +77,11 @@ jobs:
         run: |
           cd build_src/android-app
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v8.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v9.apk"
 
       - name: Upload Offline APK
         if: ${{ github.event_name == 'push' }}
         uses: actions/upload-artifact@v4
         with:
-          name: HindiSanskritPdfReader-v8-APK
-          path: HindiSanskritPdfReader-v8.apk
+          name: HindiSanskritPdfReader-v9-APK
+          path: HindiSanskritPdfReader-v9.apk

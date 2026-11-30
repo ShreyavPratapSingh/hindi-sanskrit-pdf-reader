@@ -1,17 +1,84 @@
-name: Build Android APK
+name: Build Offline APK & Cumulative Learn
 
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      youtube_url:
+        description: 'Optional: YouTube URL to extract phonemes (leave empty to just build APK)'
+        required: false
+        default: ''
+      clip_section:
+        description: 'Optional: Time range (example: *00:01:00-00:01:30)'
+        required: false
+        default: '*00:01:00-00:01:30'
+      new_word_rules:
+        description: 'Optional: Add permanent rules (format: word1=spoken1; word2=spoken2)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  learn_and_build:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Unzip project archive
+        run: |
+          ZIP_FILE=$(ls -t *.zip | head -n 1)
+          echo "Using archive: $ZIP_FILE"
+          rm -rf build_src
+          mkdir -p build_src
+          unzip -o "$ZIP_FILE" -d build_src
+
+          # Initialize root dictionary once from the ZIP if it does not exist yet
+          if [ ! -f "pronunciation_dict.json" ]; then
+            cp build_src/android-app/app/src/main/assets/pronunciation_dict.json ./pronunciation_dict.json
+          fi
+
+      - name: Optional cumulative YouTube learning (never resets previous data)
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.youtube_url != '' || inputs.new_word_rules != '') }}
+        run: |
+          if [ -n "${{ inputs.youtube_url }}" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+            pip install -q yt-dlp allosaurus
+            python3 build_src/learning/learn_and_merge.py "${{ inputs.youtube_url }}" "${{ inputs.clip_section }}" "${{ inputs.new_word_rules }}"
+          else
+            python3 -c "
+import json
+from pathlib import Path
+p = Path('pronunciation_dict.json')
+d = json.loads(p.read_text(encoding='utf-8'))
+for pair in '''${{ inputs.new_word_rules }}'''.split(';'):
+    if '=' in pair:
+        k, v = pair.split('=', 1)
+        if k.strip() and v.strip():
+            d[k.strip()] = v.strip()
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add pronunciation_dict.json
+          if [ -f "learned_sessions_log.txt" ]; then
+            git add learned_sessions_log.txt
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Append learned pronunciations [skip ci]"
+            git push
+          fi
+
+      - name: Bake permanent dictionary into Android APK assets
+        run: |
+          cp -f pronunciation_dict.json build_src/android-app/app/src/main/assets/pronunciation_dict.json
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -24,20 +91,14 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Unzip project and compile APK
+      - name: Compile Offline Android APK
         run: |
-          ZIP_FILE=$(ls -t *.zip | head -n 1)
-          echo "Using archive: $ZIP_FILE"
-          rm -rf build_src
-          mkdir -p build_src
-          unzip -o "$ZIP_FILE" -d build_src
-          PROJECT_DIR=$(dirname "$(find build_src -maxdepth 2 \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1)")
-          cd "$PROJECT_DIR"
+          cd build_src/android-app
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v3.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v6-offline.apk"
 
-      - name: Upload APK artifact
+      - name: Upload Offline APK
         uses: actions/upload-artifact@v4
         with:
-          name: HindiSanskritPdfReader-v3-APK
-          path: HindiSanskritPdfReader-v3.apk
+          name: HindiSanskritPdfReader-v6-Offline-APK
+          path: HindiSanskritPdfReader-v6-offline.apk

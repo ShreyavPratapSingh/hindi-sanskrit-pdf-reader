@@ -1,4 +1,4 @@
-name: Build Offline APK & Trigger Kaggle GPU
+name: Build APK and Train Voice (Kaggle GPU)
 
 on:
   push:
@@ -6,82 +6,169 @@ on:
     paths:
       - '*.zip'
   schedule:
-    # Auto-starts a 9.5-hour Kaggle GPU run every Mon, Wed, Fri (28.5 hrs/week)
-    - cron: '0 2 * * 1,3,5'
+    - cron: '0 2 * * 1,3,5'      # Mon/Wed/Fri: start a Kaggle GPU run
+    - cron: '30 */6 * * *'       # every 6 hours: collect a finished voice
   workflow_dispatch:
     inputs:
       auto_learn:
-        description: 'Trigger Kaggle GPU learning run (true/false)'
+        description: 'true = start Kaggle GPU run, false = collect finished voice now'
         required: false
         default: 'true'
 
 permissions:
   contents: write
 
-jobs:
-  trigger_kaggle_or_build:
-    runs-on: ubuntu-latest
+env:
+  KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+  KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+  KERNEL_SLUG: shreyavpratapsingh/fork-of-notebook48e4e62037
+  SHERPA_VERSION: v1.12.40
 
+jobs:
+  # ---------------------------------------------------------------- start a GPU run
+  start_kaggle:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 2 * * 1,3,5') || (github.event_name == 'workflow_dispatch' && inputs.auto_learn != 'false') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start Kaggle GPU run (carries previous clips and checkpoints forward)
+        run: |
+          pip install -q -U kaggle
+          STATUS=$(kaggle kernels status "$KERNEL_SLUG" || true)
+          echo "Current Kaggle status: $STATUS"
+          if echo "$STATUS" | grep -qiE "running|queued"; then
+            echo "Kaggle GPU run is already active. Skipping."
+            exit 0
+          fi
+
+          mkdir -p prev prev_ds job
+
+          # 1) previous run output -> private dataset "voice-state" (lets training resume)
+          kaggle kernels output "$KERNEL_SLUG" -p prev || true
+          if [ -d prev/state ]; then
+            cp -r prev/state/. prev_ds/
+            printf '{"title":"voice-state","id":"%s/voice-state","licenses":[{"name":"CC0-1.0"}],"isPrivate":true}' "$KAGGLE_USERNAME" > prev_ds/dataset-metadata.json
+            if kaggle datasets status "$KAGGLE_USERNAME/voice-state" >/dev/null 2>&1; then
+              kaggle datasets version -p prev_ds -m "state $(date -u +%F-%H%M)" --dir-mode zip
+            else
+              kaggle datasets create -p prev_ds --dir-mode zip
+            fi
+            for i in $(seq 1 40); do
+              S=$(kaggle datasets status "$KAGGLE_USERNAME/voice-state" 2>&1 || true)
+              echo "dataset status: $S"
+              echo "$S" | grep -qi "ready" && break
+              sleep 15
+            done
+          else
+            echo "No previous state yet (first run)."
+          fi
+
+          # 2) push the notebook with GPU + internet (+ state dataset if it exists)
+          kaggle kernels pull "$KERNEL_SLUG" -p job -m
+          python3 - <<'PY'
+          import json, os, subprocess
+          p = "job/kernel-metadata.json"
+          d = json.load(open(p))
+          d["enable_gpu"] = True
+          d["enable_internet"] = True
+          d["is_private"] = True
+          user = os.environ["KAGGLE_USERNAME"]
+          ok = subprocess.run(["kaggle", "datasets", "status", f"{user}/voice-state"],
+                              capture_output=True, text=True).returncode == 0
+          d["dataset_sources"] = [f"{user}/voice-state"] if ok else []
+          json.dump(d, open(p, "w"), indent=2)
+          PY
+          kaggle kernels push -p job
+          echo "Kaggle GPU run started."
+
+  # ---------------------------------------------------------------- collect finished voice
+  collect_voice:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '30 */6 * * *') || (github.event_name == 'workflow_dispatch' && inputs.auto_learn == 'false') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Copy finished voice into the PRIVATE voice repo
+        env:
+          VOICE_REPO: ${{ secrets.VOICE_REPO }}
+          VOICE_REPO_TOKEN: ${{ secrets.VOICE_REPO_TOKEN }}
+        run: |
+          if [ -z "$VOICE_REPO" ] || [ -z "$VOICE_REPO_TOKEN" ]; then
+            echo "VOICE_REPO / VOICE_REPO_TOKEN secrets are not set yet. Skipping."; exit 0
+          fi
+          pip install -q -U kaggle
+          STATUS=$(kaggle kernels status "$KERNEL_SLUG" || true); echo "$STATUS"
+          if ! echo "$STATUS" | grep -qi "complete"; then echo "Kaggle run not finished yet."; exit 0; fi
+          mkdir -p out && kaggle kernels output "$KERNEL_SLUG" -p out || true
+          if [ ! -f out/voice_out/READY ]; then echo "No voice exported yet (needs more data or training)."; exit 0; fi
+          git clone "https://x-access-token:${VOICE_REPO_TOKEN}@github.com/${VOICE_REPO}.git" vr
+          cd vr
+          NEW=$(cat ../out/voice_out/READY)
+          if [ -f READY ] && [ "$(cat READY)" = "$NEW" ]; then echo "Already collected."; exit 0; fi
+          cp ../out/voice_out/voice.onnx ../out/voice_out/tokens.txt ../out/voice_out/READY .
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A && git commit -m "New voice $NEW" && git push
+
+  # ---------------------------------------------------------------- build the app
+  build_apk:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Trigger Kaggle GPU Notebook Remotely
-        if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
-        env:
-          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
-          KERNEL_SLUG: shreyavpratapsingh/fork-of-notebook48e4e62037
+      - name: Unzip newest project archive
         run: |
-          pip install -q -U kaggle
-
-          STATUS=$(kaggle kernels status "$KERNEL_SLUG" || true)
-          echo "Current Kaggle status: $STATUS"
-          if echo "$STATUS" | grep -qiE "running|queued"; then
-            echo "Kaggle GPU run is already active. Skipping duplicate trigger."
-            exit 0
-          fi
-
-          mkdir -p kaggle_job
-          kaggle kernels pull "$KERNEL_SLUG" -p kaggle_job -m
-          python3 -c "import json; p='kaggle_job/kernel-metadata.json'; d=json.load(open(p)); d['enable_gpu']=True; d['enable_internet']=True; d['is_private']=True; json.dump(d, open(p,'w'), indent=2)"
-          kaggle kernels push -p kaggle_job
-          echo "Kaggle GPU learning run started successfully."
-
-      - name: Unzip project archive for APK build
-        if: ${{ github.event_name == 'push' }}
-        run: |
-          ZIP_FILE=$(ls -t *.zip | head -n 1)
-          rm -rf build_src
-          mkdir -p build_src
+          ZIP_FILE=$(ls *.zip | sort -V | tail -n 1)
+          echo "Using archive: $ZIP_FILE"
+          rm -rf build_src && mkdir -p build_src
           unzip -o "$ZIP_FILE" -d build_src
-          if [ -f "pronunciation_dict.json" ]; then
+          if [ -f pronunciation_dict.json ]; then
             cp -f pronunciation_dict.json build_src/android-app/app/src/main/assets/pronunciation_dict.json
           fi
 
+      - name: Add offline neural voice engine (sherpa-onnx) and built-in Hindi voice
+        run: |
+          set -e
+          APP=build_src/android-app/app
+          V=$SHERPA_VERSION
+          curl -fsSL -o /tmp/sherpa-android.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/$V/sherpa-onnx-$V-android.tar.bz2"
+          mkdir -p /tmp/sx && tar xjf /tmp/sherpa-android.tar.bz2 -C /tmp/sx
+          for ABI in arm64-v8a armeabi-v7a; do
+            mkdir -p $APP/src/main/jniLibs/$ABI
+            cp /tmp/sx/jniLibs/$ABI/libonnxruntime.so /tmp/sx/jniLibs/$ABI/libsherpa-onnx-jni.so $APP/src/main/jniLibs/$ABI/
+          done
+          mkdir -p $APP/src/main/java/com/k2fsa/sherpa/onnx
+          curl -fsSL -o $APP/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$V/sherpa-onnx/kotlin-api/Tts.kt"
+          curl -fsSL -o /tmp/voice.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-rohan-medium.tar.bz2"
+          tar xjf /tmp/voice.tar.bz2 -C /tmp
+          mkdir -p $APP/src/main/assets/voice_builtin
+          cp /tmp/vits-piper-hi_IN-rohan-medium/hi_IN-rohan-medium.onnx $APP/src/main/assets/voice_builtin/model.onnx
+          cp /tmp/vits-piper-hi_IN-rohan-medium/tokens.txt $APP/src/main/assets/voice_builtin/tokens.txt
+          rm -rf $APP/src/main/assets/espeak-ng-data
+          cp -r /tmp/vits-piper-hi_IN-rohan-medium/espeak-ng-data $APP/src/main/assets/espeak-ng-data
+          test -s $APP/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt
+          test -s $APP/src/main/jniLibs/arm64-v8a/libsherpa-onnx-jni.so
+          test -s $APP/src/main/assets/voice_builtin/model.onnx
+          echo "Neural voice runtime added."
+
       - name: Set up JDK 17
-        if: ${{ github.event_name == 'push' }}
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
       - name: Set up Gradle
-        if: ${{ github.event_name == 'push' }}
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Compile Offline Android APK
-        if: ${{ github.event_name == 'push' }}
+      - name: Compile Android APK
         run: |
           cd build_src/android-app
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v9.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v10.apk"
 
-      - name: Upload Offline APK
-        if: ${{ github.event_name == 'push' }}
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: HindiSanskritPdfReader-v9-APK
-          path: HindiSanskritPdfReader-v9.apk
+          name: HindiSanskritPdfReader-v10-APK
+          path: HindiSanskritPdfReader-v10.apk

@@ -1,22 +1,14 @@
-name: Build Offline APK & Cumulative Learn
+name: Build Offline APK & Auto-Learn Channels
 
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
     inputs:
-      youtube_url:
-        description: 'Optional: YouTube URL to extract phonemes (leave empty to just build APK)'
+      auto_learn:
+        description: 'Run automated channel learning (true/false)'
         required: false
-        default: ''
-      clip_section:
-        description: 'Optional: Time range (example: *00:01:00-00:01:30)'
-        required: false
-        default: '*00:01:00-00:01:30'
-      new_word_rules:
-        description: 'Optional: Add permanent rules (format: word1=spoken1; word2=spoken2)'
-        required: false
-        default: ''
+        default: 'true'
 
 permissions:
   contents: write
@@ -41,70 +33,54 @@ jobs:
             cp build_src/android-app/app/src/main/assets/pronunciation_dict.json ./pronunciation_dict.json
           fi
 
-      - name: Optional cumulative YouTube learning
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.youtube_url != '' || inputs.new_word_rules != '') }}
-        env:
-          YOUTUBE_URL: ${{ inputs.youtube_url }}
-          CLIP_SECTION: ${{ inputs.clip_section }}
-          NEW_WORD_RULES: ${{ inputs.new_word_rules }}
+      - name: Auto-learn new words from the 5 YouTube channels
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_learn == 'true' }}
         run: |
-          if [ -n "$YOUTUBE_URL" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg
-            pip install -q yt-dlp allosaurus
-            python3 build_src/learning/learn_and_merge.py "$YOUTUBE_URL" "$CLIP_SECTION" "$NEW_WORD_RULES"
-          else
-            python3 - << 'EOF'
-          import json
-          import os
-          from pathlib import Path
-
-          p = Path("pronunciation_dict.json")
-          d = json.loads(p.read_text(encoding="utf-8"))
-          rules = os.environ.get("NEW_WORD_RULES", "")
-          for pair in rules.split(";"):
-              if "=" in pair:
-                  k, v = pair.split("=", 1)
-                  if k.strip() and v.strip():
-                      d[k.strip()] = v.strip()
-          p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          EOF
-          fi
+          pip install -q -U yt-dlp
+          python3 build_src/learning/auto_learn_channels.py
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add pronunciation_dict.json
+          if [ -f "processed_videos.json" ]; then
+            git add processed_videos.json
+          fi
           if [ -f "learned_sessions_log.txt" ]; then
             git add learned_sessions_log.txt
           fi
           if ! git diff --cached --quiet; then
-            git commit -m "Append learned pronunciations [skip ci]"
+            git commit -m "Auto-learned new pronunciations from channels [skip ci]"
             git push
           fi
 
-      - name: Bake permanent dictionary into Android APK assets
+      - name: Bake dictionary into Android APK assets
+        if: ${{ github.event_name == 'push' }}
         run: |
           cp -f pronunciation_dict.json build_src/android-app/app/src/main/assets/pronunciation_dict.json
 
       - name: Set up JDK 17
+        if: ${{ github.event_name == 'push' }}
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
       - name: Set up Gradle
+        if: ${{ github.event_name == 'push' }}
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
       - name: Compile Offline Android APK
+        if: ${{ github.event_name == 'push' }}
         run: |
           cd build_src/android-app
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v6-offline.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/HindiSanskritPdfReader-v8.apk"
 
       - name: Upload Offline APK
+        if: ${{ github.event_name == 'push' }}
         uses: actions/upload-artifact@v4
         with:
-          name: HindiSanskritPdfReader-v6-Offline-APK
-          path: HindiSanskritPdfReader-v6-offline.apk
+          name: HindiSanskritPdfReader-v8-APK
+          path: HindiSanskritPdfReader-v8.apk

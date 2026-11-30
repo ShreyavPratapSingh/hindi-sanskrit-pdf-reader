@@ -12,3 +12,10 @@
   - @sadhanpath: scanned 2 videos, +0 rules
   - @gurukripahikevalam: scanned 2 videos, +0 rules
   - @vrindavanrasmahima: scanned 2 videos, +0 rules
+
+[2026-11-30 10:19 UTC] Full-Channel Run | All Titles: 15559 | Captions OK: 0 | New rules: +266 | Total rules: 578
+  - @bhajanmarg: 4464 total videos, 0 captions ok, 4464 captions left, +111 rules
+  - @shrihitradhakripa: 2587 total videos, 0 captions ok, 2587 captions left, +53 rules
+  - @sadhanpath: 2569 total videos, 0 captions ok, 2569 captions left, +15 rules
+  - @gurukripahikevalam: 155 total videos, 0 captions ok, 155 captions left, +3 rules
+  - @vrindavanrasmahima: 5784 total videos, 0 captions ok, 5784 captions left, +84 rules

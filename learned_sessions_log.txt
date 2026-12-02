@@ -19,3 +19,5 @@
   - @sadhanpath: 2569 total videos, 0 captions ok, 2569 captions left, +15 rules
   - @gurukripahikevalam: 155 total videos, 0 captions ok, 155 captions left, +3 rules
   - @vrindavanrasmahima: 5784 total videos, 0 captions ok, 5784 captions left, +84 rules
+
+[2026-12-02 04:14 UTC] Kaggle GPU Run | New rules: +66 | Total rules: 644
